@@ -246,6 +246,8 @@ class Qwen3Model(nn.Module):
             bias=False, dtype=cfg["dtype"]
         )
 
+        self.out_head.weight = self.tok_emb.weight
+
         # Reusable utilities
         if cfg["head_dim"] is None:
             head_dim = cfg["emb_dim"] // cfg["n_heads"]
