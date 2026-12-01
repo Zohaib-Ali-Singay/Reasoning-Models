@@ -13,7 +13,7 @@ from reasoning_model import (
     QWEN_CONFIG_06_B, Qwen3Model, Qwen3Tokenizer,
     generate_text_basic_stream, generate_text_basic_stream_cache,
 )
-from rl_grpo_training import compute_grpo_loss, policy_logprobs, train_rlvr_grpo
+from rl_grpo_training import clipped_grpo_loss, compute_grpo_loss, policy_logprobs, train_rlvr_grpo
 from run_experiment import (
     ensure_asset, evaluate_model, exclude_heldout, file_sha256, read_dataset, write_comparison,
 )
@@ -75,6 +75,62 @@ class PipelineTest(unittest.TestCase):
         torch.testing.assert_close(top.exp(), torch.tensor([[0.0, 0.0, 1.0]]))
         top[0, -1].backward()
         self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_clipped_ratio_and_sampled_reference_kl(self):
+        probabilities = torch.tensor([1.4, 0.6, 1.1]).log().requires_grad_()
+        current = [token.reshape(1) for token in probabilities]
+        old = [torch.zeros(1)] * 3
+        loss, kl, fraction = clipped_grpo_loss(
+            current, old, None, torch.tensor([1.0, -1.0, 1.0]), 0.2, 0.0,
+        )
+        torch.testing.assert_close(loss, torch.tensor(-0.5))
+        torch.testing.assert_close(fraction, torch.tensor(2 / 3))
+        self.assertEqual(kl.item(), 0)
+        loss.backward()
+        torch.testing.assert_close(probabilities.grad, torch.tensor([0.0, 0.0, -1.1 / 3]))
+
+        new_logp = torch.tensor([-1.5], requires_grad=True)
+        reference_logp = torch.tensor([-1.0])
+        loss, kl, _ = clipped_grpo_loss(
+            [new_logp], [new_logp.detach()], [reference_logp], torch.zeros(1), 0.2, 0.04,
+        )
+        torch.testing.assert_close(kl, torch.expm1(torch.tensor(0.5)) - 0.5)
+        loss.backward()
+        self.assertLess(new_logp.grad.item(), 0.0)
+
+    def test_clipped_training_resume_keeps_reference_frozen(self):
+        policy, resumed, reference = (Qwen3Model(CFG) for _ in range(3))
+        for model in (policy, resumed, reference):
+            model.load_state_dict(self.base.state_dict())
+        options = dict(
+            num_rollouts=32, max_new_tokens=1, seed=87, temperature=20.0, lr=1e-2,
+            clip_epsilon=0.2, kl_beta=0.04, policy_updates=2,
+            reference_model=reference, reference_id="toy-reference",
+        )
+        full_path, resume_path = self.directory / "clipped-full", self.directory / "clipped-resume"
+        train_rlvr_grpo(policy, self.tokenizer, [EXAMPLE], CPU,
+                       steps=2, checkpoint_dir=full_path, **options)
+        train_rlvr_grpo(resumed, self.tokenizer, [EXAMPLE], CPU,
+                       steps=1, checkpoint_dir=resume_path, **options)
+        saved = resume_path / "checkpoint-latest.pth"
+        train_rlvr_grpo(resumed, self.tokenizer, [EXAMPLE], CPU,
+                       steps=2, checkpoint_dir=resume_path, resume_from=saved, **options)
+        state = torch.load(saved, weights_only=True)
+        self.assertEqual([row["optimizer_updates"] for row in state["history"]], [2, 2])
+        self.assertGreater(state["history"][0]["reference_kl"], 0)
+        first_parameter = next(iter(state["optimizer"]["state"].values()))
+        self.assertEqual(first_parameter["step"].item(), 4)
+        for key, value in policy.state_dict().items():
+            torch.testing.assert_close(value, resumed.state_dict()[key], rtol=0, atol=0)
+        for key, value in reference.state_dict().items():
+            torch.testing.assert_close(value, self.base.state_dict()[key], rtol=0, atol=0)
+        self.assertTrue(all(p.grad is None and not p.requires_grad for p in reference.parameters()))
+        with self.assertRaisesRegex(ValueError, "original settings"):
+            train_rlvr_grpo(
+                resumed, self.tokenizer, [EXAMPLE], CPU, steps=3,
+                checkpoint_dir=resume_path, resume_from=saved,
+                **dict(options, reference_id="different-reference"),
+            )
 
     def test_bf16_autocast_keeps_scoring_gradients(self):
         torch.manual_seed(87)

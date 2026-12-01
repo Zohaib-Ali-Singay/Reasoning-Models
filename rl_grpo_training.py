@@ -1,10 +1,11 @@
-"""RLVR with a simplified group-relative, sequence-level policy gradient."""
+"""RLVR with clipped GRPO and a sequence-level baseline."""
 
 import csv
 import hashlib
 import json
 import math
 import random
+import time
 from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -94,86 +95,147 @@ def sample_response(
     return full_token_ids, input_ids.numel(), tokenizer.decode(generated)
 
 
-def sequence_logprob(model, token_ids, prompt_len, temperature=1.0, top_p=1.0):
+def response_logprobs(model, token_ids, prompt_len, temperature=1.0, top_p=1.0):
     logits = model(token_ids.unsqueeze(0)).squeeze(0)[prompt_len - 1:-1]
     logprobs = policy_logprobs(logits, temperature, top_p)
-    selected = logprobs.gather(1, token_ids[prompt_len:].unsqueeze(-1))
-    return selected.sum()
+    return logprobs.gather(1, token_ids[prompt_len:].unsqueeze(-1)).squeeze(-1)
+
+
+def sequence_logprob(model, token_ids, prompt_len, temperature=1.0, top_p=1.0):
+    return response_logprobs(model, token_ids, prompt_len, temperature, top_p).sum()
+
+
+@torch.no_grad()
+def _sample_group(model, tokenizer, example, device, num_rollouts, max_new_tokens,
+                  temperature, top_p, use_bf16_autocast):
+    prompt = render_prompt(example["problem"])
+    rollouts, samples, rewards = [], [], []
+    with torch.autocast(torch.device(device).type, dtype=torch.bfloat16,
+                        enabled=use_bf16_autocast):
+        for _ in range(num_rollouts):
+            ids, length, response = sample_response(
+                model, tokenizer, prompt, device, max_new_tokens, temperature, top_p
+            )
+            verdict, answer = grade_response(response, example["answer"])
+            reward = float(verdict == Verdict.CORRECT)
+            rollouts.append((ids, length))
+            rewards.append(reward)
+            samples.append({
+                "text": response, "answer": answer, "verdict": verdict.value,
+                "reward": reward, "gen_len": ids.numel() - length,
+            })
+    values = torch.tensor(rewards, device=device)
+    advantages = (values - values.mean()) / (values.std() + 1e-4)
+    return rollouts, advantages, {
+        "rewards": rewards, "advantages": advantages.tolist(), "samples": samples,
+        "no_signal": min(rewards) == max(rewards),
+    }
+
+
+def _score_group(model, rollouts, device, temperature, top_p, use_bf16_autocast):
+    # Give sampling and differentiable scoring separate autocast caches.
+    with torch.autocast(torch.device(device).type, dtype=torch.bfloat16,
+                        enabled=use_bf16_autocast):
+        scores = [response_logprobs(model, ids, length, temperature, top_p)
+                  for ids, length in rollouts]
+    if not torch.stack([torch.isfinite(score).all() for score in scores]).all():
+        raise FloatingPointError("Non-finite sampled-token log probability. Try top_p=1.0.")
+    return scores
 
 
 def compute_grpo_loss(
-    model,
-    tokenizer,
-    example,
-    device,
-    num_rollouts=2,
-    max_new_tokens=256,
-    temperature=1.0,
-    top_p=1.0,
-    *,
-    use_bf16_autocast=False,
+    model, tokenizer, example, device, num_rollouts=2, max_new_tokens=256,
+    temperature=1.0, top_p=1.0, *, use_bf16_autocast=False,
 ):
+    """Compute the sequence-level baseline loss for callers using the original API."""
     if num_rollouts < 2:
         raise ValueError("num_rollouts must be at least two")
-    prompt = render_prompt(example["problem"])
-    samples, rollouts, roll_rewards = [], [], []
     was_training = model.training
     model.eval()
     try:
-        # Give sampling and scoring distinct autocast caches. Sampling casts
-        # weights under no_grad; those casts must not be reused for backward.
-        device_type = torch.device(device).type
-        with torch.no_grad(), torch.autocast(
-            device_type, dtype=torch.bfloat16, enabled=use_bf16_autocast
-        ):
-            for _ in range(num_rollouts):
-                token_ids, prompt_len, text = sample_response(
-                    model, tokenizer, prompt, device, max_new_tokens, temperature, top_p
-                )
-                verdict, answer = grade_response(text, example["answer"])
-                reward = float(verdict == Verdict.CORRECT)
-                rollouts.append((token_ids, prompt_len))
-                roll_rewards.append(reward)
-                samples.append({
-                    "text": text,
-                    "answer": answer,
-                    "verdict": verdict.value,
-                    "reward": reward,
-                    "gen_len": token_ids.numel() - prompt_len,
-                })
-
-        rewards = torch.tensor(roll_rewards, device=device)
-        advantages = (rewards - rewards.mean()) / (rewards.std() + 1e-4)
-        no_signal = min(roll_rewards) == max(roll_rewards)
-        if no_signal:
+        rollouts, advantages, stats = _sample_group(
+            model, tokenizer, example, device, num_rollouts, max_new_tokens,
+            temperature, top_p, use_bf16_autocast,
+        )
+        if stats["no_signal"]:
             loss = next(model.parameters()).reshape(-1)[0].float() * 0
         else:
-            with torch.autocast(
-                device_type, dtype=torch.bfloat16, enabled=use_bf16_autocast
-            ):
-                logps = torch.stack([
-                    sequence_logprob(model, ids, length, temperature, top_p)
-                    for ids, length in rollouts
-                ])
-            if not torch.isfinite(logps).all():
-                raise FloatingPointError(
-                    "A sampled token had non-finite log probability during scoring. "
-                    "Use top_p=1.0 to avoid a cutoff that is sensitive to rounding."
-                )
-            loss = -(advantages * logps).mean()
-
-        return {
-            "loss": loss.item(),
-            "pg_loss": loss.item(),
-            "rewards": roll_rewards,
-            "advantages": advantages.tolist(),
-            "samples": samples,
-            "no_signal": no_signal,
-            "loss_tensor": loss,
-        }
+            scores = _score_group(
+                model, rollouts, device, temperature, top_p, use_bf16_autocast,
+            )
+            loss = -(advantages * torch.stack([value.sum() for value in scores])).mean()
+        return {**stats, "loss": loss.item(), "pg_loss": loss.item(), "loss_tensor": loss}
     finally:
         model.train(was_training)
 
+
+def clipped_grpo_loss(current, old, reference, advantages, epsilon, beta):
+    """Average per-token contributions within each response, then across responses."""
+    objectives, penalties, clipped = [], [], []
+    for index, (new_logp, old_logp) in enumerate(zip(current, old)):
+        ratio = (new_logp - old_logp).exp()
+        bounded = ratio.clamp(1 - epsilon, 1 + epsilon)
+        advantage = advantages[index]
+        policy = ratio * advantage
+        clipped_policy = bounded * advantage
+        objectives.append(-torch.minimum(policy, clipped_policy).mean())
+        clipped.append((clipped_policy < policy).float().mean())
+        if beta:
+            log_ratio = reference[index] - new_logp
+            penalties.append((log_ratio.expm1() - log_ratio).mean())
+
+    policy_loss = torch.stack(objectives).mean()
+    kl = torch.stack(penalties).mean() if penalties else policy_loss.new_zeros(())
+    return policy_loss + beta * kl, kl, torch.stack(clipped).mean()
+
+
+def _update_policy(model, optimizer, loss):
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+    optimizer.step()
+
+
+def _train_clipped_group(
+    model, reference, optimizer, tokenizer, example, device, num_rollouts,
+    max_new_tokens, temperature, top_p, use_bf16_autocast, epsilon, beta, updates,
+):
+    model.eval()
+    try:
+        rollouts, advantages, stats = _sample_group(
+            model, tokenizer, example, device, num_rollouts, max_new_tokens,
+            temperature, top_p, use_bf16_autocast,
+        )
+        if stats["no_signal"]:
+            return {**stats, "loss": 0.0, "reference_kl": 0.0,
+                    "clip_fraction": 0.0, "optimizer_updates": 0}
+
+        reference_scores = None
+        if beta:
+            with torch.no_grad():
+                reference_scores = _score_group(
+                    reference, rollouts, device, temperature, top_p, use_bf16_autocast,
+                )
+
+        for update in range(updates):
+            current = _score_group(
+                model, rollouts, device, temperature, top_p, use_bf16_autocast,
+            )
+            if update == 0:
+                # Same weights as rollout generation. Keep this denominator
+                # fixed across all updates to this group.
+                old = [value.detach() for value in current]
+            loss, kl, clip_fraction = clipped_grpo_loss(
+                current, old, reference_scores, advantages, epsilon, beta,
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError("The clipped GRPO loss became non-finite")
+            _update_policy(model, optimizer, loss)
+
+        return {**stats, "loss": loss.item(), "reference_kl": kl.item(),
+                "clip_fraction": clip_fraction.item(), "optimizer_updates": updates}
+    finally:
+        model.train()
 
 def _atomic_write(path, write, binary=False):
     path = Path(path)
@@ -219,6 +281,11 @@ def train_rlvr_grpo(
     resume_from=None,
     checkpoint_metadata=None,
     use_bf16_autocast=False,
+    clip_epsilon=None,
+    kl_beta=0.0,
+    policy_updates=1,
+    reference_model=None,
+    reference_id=None,
 ):
     if not math_data or any(
         not isinstance(row, dict) or any(
@@ -235,6 +302,21 @@ def train_rlvr_grpo(
     device = torch.device(device)
     if use_bf16_autocast and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
         raise ValueError("BF16 autocast requires a supported CUDA GPU")
+
+    if not math.isfinite(kl_beta) or kl_beta < 0 or policy_updates < 1:
+        raise ValueError("KL coefficient must be finite and non-negative, and policy updates positive")
+    if clip_epsilon is None:
+        if kl_beta or policy_updates != 1 or reference_model is not None:
+            raise ValueError("KL and multiple policy updates require a clipped objective")
+    else:
+        if not 0 < clip_epsilon < 1:
+            raise ValueError("Clip epsilon must be between zero and one")
+        if top_p not in (None, 1.0):
+            raise ValueError("Clipped GRPO requires full-support sampling (top_p=1.0)")
+        if kl_beta:
+            if reference_model is None or reference_model is model or not reference_id:
+                raise ValueError("KL requires a separate frozen reference and a reference ID")
+            reference_model.requires_grad_(False).eval()
 
     order = list(range(len(math_data)))
     random.Random(seed).shuffle(order)
@@ -254,6 +336,10 @@ def train_rlvr_grpo(
         "bf16_autocast": use_bf16_autocast,
         "metadata": checkpoint_metadata or {},
     }
+
+    if clip_epsilon is not None:
+        settings.update(clip_epsilon=clip_epsilon, kl_beta=kl_beta,
+                        policy_updates=policy_updates, reference_id=reference_id)
 
     destination = Path(checkpoint_dir)
     checkpoint = destination / "checkpoint-latest.pth"
@@ -287,22 +373,26 @@ def train_rlvr_grpo(
 
     model.train()
     for step in range(first_step, steps):
-        optimizer.zero_grad(set_to_none=True)
+        started = time.perf_counter()
         example = math_data[order[step % len(order)]]
-        stats = compute_grpo_loss(
-            model, tokenizer, example, device, num_rollouts, max_new_tokens,
-            temperature, top_p, use_bf16_autocast=use_bf16_autocast,
-        )
-
-        if not stats["no_signal"]:
-            stats["loss_tensor"].backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
+        if clip_epsilon is None:
+            stats = compute_grpo_loss(
+                model, tokenizer, example, device, num_rollouts, max_new_tokens,
+                temperature, top_p, use_bf16_autocast=use_bf16_autocast,
+            )
+            if not stats["no_signal"]:
+                _update_policy(model, optimizer, stats["loss_tensor"])
+            del stats["loss_tensor"]
+        else:
+            stats = _train_clipped_group(
+                model, reference_model, optimizer, tokenizer, example, device,
+                num_rollouts, max_new_tokens, temperature, top_p, use_bf16_autocast,
+                clip_epsilon, kl_beta, policy_updates,
+            )
 
         verdicts = Counter(sample["verdict"] for sample in stats["samples"])
         reward_avg = sum(stats["rewards"]) / num_rollouts
         avg_len = sum(sample["gen_len"] for sample in stats["samples"]) / num_rollouts
-        del stats["loss_tensor"]
         completed = step + 1
         history.append({
             "step": completed,
@@ -313,11 +403,21 @@ def train_rlvr_grpo(
             "no_signal": int(stats["no_signal"]),
             **{verdict.value: verdicts[verdict.value] for verdict in Verdict},
         })
+        if clip_epsilon is not None:
+            history[-1].update({key: stats[key] for key in
+                                ("reference_kl", "clip_fraction", "optimizer_updates")})
         _save_metrics(metrics, history)
+        diagnostics = ""
+        if clip_epsilon is not None:
+            diagnostics = (
+                f" updates={stats['optimizer_updates']} kl={stats['reference_kl']:.6f}"
+                f" clip_fraction={stats['clip_fraction']:.3f}"
+            )
         print(
             f"[Step {completed}/{steps}] loss={stats['loss']:.4f} "
             f"reward_avg={reward_avg:.3f} avg_resp_len={avg_len:.1f} "
-            f"no_signal={stats['no_signal']}", flush=True,
+            f"no_signal={stats['no_signal']}{diagnostics} "
+            f"group_seconds={time.perf_counter() - started:.1f}", flush=True,
         )
 
         if completed == steps or (checkpoint_every and completed % checkpoint_every == 0):
