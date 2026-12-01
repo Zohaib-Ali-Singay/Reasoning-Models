@@ -95,15 +95,34 @@ def read_dataset(path, *, skip_missing_answers=False):
     return rows
 
 
+def exclude_heldout(training, heldout):
+    heldout_ids = {row["unique_id"] for row in heldout if row.get("unique_id")}
+    heldout_problems = {" ".join(row["problem"].split()) for row in heldout}
+    eligible = [
+        row for row in training
+        if row.get("unique_id") not in heldout_ids
+        and " ".join(row["problem"].split()) not in heldout_problems
+    ]
+    excluded = len(training) - len(eligible)
+    if excluded:
+        print(f"Excluded {excluded} training rows matching held-out IDs or questions", flush=True)
+    if not eligible:
+        raise ValueError("No training examples remain after excluding held-out problems")
+    return eligible
+
+
+def official_splits(directory):
+    heldout = read_dataset(directory / EVAL_DATA)
+    if len(heldout) != 500:
+        raise ValueError(f"Expected 500 MATH-500 examples, found {len(heldout)}")
+    training = read_dataset(directory / TRAIN_DATA, skip_missing_answers=True)
+    return exclude_heldout(training, heldout), heldout
+
+
 def setup_assets(directory):
     for name, (url, size, checksum) in ASSETS.items():
         ensure_asset(directory / name, url, size, checksum)
-    train = read_dataset(directory / TRAIN_DATA, skip_missing_answers=True)
-    heldout = read_dataset(directory / EVAL_DATA)
-    train_ids = {row["unique_id"] for row in train}
-    heldout_ids = {row["unique_id"] for row in heldout}
-    if len(train_ids) != len(train) or len(heldout_ids) != 500 or len(heldout) != 500 or train_ids & heldout_ids:
-        raise ValueError("The expected disjoint OpenAI MATH splits could not be verified")
+    train, heldout = official_splits(directory)
     print(f"Ready: {len(train):,} training and {len(heldout):,} held-out problems")
 
 
@@ -125,10 +144,7 @@ def load_model(weights, device):
 
 
 def train(args):
-    data = read_dataset(
-        args.train_data or args.assets / TRAIN_DATA,
-        skip_missing_answers=args.train_data is None,
-    )
+    data = read_dataset(args.train_data) if args.train_data else official_splits(args.assets)[0]
     if args.steps < 1 or args.rollouts < 2 or args.max_new_tokens < 1:
         raise ValueError("Training requires positive steps and generation length, and at least two rollouts")
     device = resolve_device(args.device)

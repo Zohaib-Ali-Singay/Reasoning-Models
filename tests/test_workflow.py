@@ -14,7 +14,9 @@ from reasoning_model import (
     generate_text_basic_stream, generate_text_basic_stream_cache,
 )
 from rl_grpo_training import compute_grpo_loss, policy_logprobs, train_rlvr_grpo
-from run_experiment import ensure_asset, evaluate_model, file_sha256, read_dataset, write_comparison
+from run_experiment import (
+    ensure_asset, evaluate_model, exclude_heldout, file_sha256, read_dataset, write_comparison,
+)
 
 
 torch.set_num_threads(1)
@@ -129,6 +131,13 @@ class PipelineTest(unittest.TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["examples"], 1)
         self.assertEqual(report["predictions"][0]["trained"]["id"], EXAMPLE["unique_id"])
+
+    def test_heldout_examples_excluded_by_id_and_question(self):
+        kept = dict(EXAMPLE, unique_id="train/1")
+        same_id = dict(EXAMPLE, problem="A different question?", unique_id="test/1")
+        same_question = dict(EXAMPLE, problem="The  held-out  question", unique_id="train/2")
+        heldout = dict(EXAMPLE, problem="The held-out question", unique_id="test/1")
+        self.assertEqual(exclude_heldout([kept, same_id, same_question], [heldout]), [kept])
 
     def test_verified_asset_and_bad_dataset(self):
         source = self.directory / "source.jsonl"
