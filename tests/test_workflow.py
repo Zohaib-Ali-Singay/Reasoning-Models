@@ -124,6 +124,13 @@ class PipelineTest(unittest.TestCase):
         target = self.directory / "nested" / "download.jsonl"
         ensure_asset(target, source.as_uri(), source.stat().st_size, file_sha256(source))
         self.assertEqual(read_dataset(target), [EXAMPLE])
+        unlabeled = dict(EXAMPLE, answer="")
+        target.write_text(
+            json.dumps(EXAMPLE) + "\n" + json.dumps(unlabeled) + "\n", encoding="utf-8",
+        )
+        self.assertEqual(read_dataset(target, skip_missing_answers=True), [EXAMPLE])
+        with self.assertRaises(ValueError):
+            read_dataset(target)
         target.write_text("{}", encoding="utf-8")
         with self.assertRaises(ValueError):
             read_dataset(target)

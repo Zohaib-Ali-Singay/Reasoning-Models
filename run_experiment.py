@@ -66,8 +66,9 @@ def ensure_asset(path, url, size, expected_sha):
     _atomic_write(path, write, binary=True)
 
 
-def read_dataset(path):
+def read_dataset(path, *, skip_missing_answers=False):
     rows = []
+    skipped = 0
     with Path(path).open(encoding="utf-8") as file:
         for line_number, line in enumerate(file, 1):
             if not line.strip():
@@ -76,12 +77,19 @@ def read_dataset(path):
                 row = json.loads(line)
             except json.JSONDecodeError as error:
                 raise ValueError(f"{path}:{line_number}: invalid JSON") from error
-            if not isinstance(row, dict) or any(
-                not isinstance(row.get(key), str) or not row[key].strip()
-                for key in ("problem", "answer")
-            ):
-                raise ValueError(f"{path}:{line_number}: expected non-empty problem and answer")
+            if not isinstance(row, dict) or not isinstance(row.get("problem"), str) or not row["problem"].strip():
+                raise ValueError(f"{path}:{line_number}: expected a non-empty problem")
+            answer = row.get("answer")
+            if answer is None or (isinstance(answer, str) and not answer.strip()):
+                if skip_missing_answers:
+                    skipped += 1
+                    continue
+                raise ValueError(f"{path}:{line_number}: expected a non-empty answer")
+            if not isinstance(answer, str):
+                raise ValueError(f"{path}:{line_number}: expected an answer string")
             rows.append(row)
+    if skipped:
+        print(f"Skipped {skipped} rows without reference answers in {path}", flush=True)
     if not rows:
         raise ValueError(f"{path}: no examples")
     return rows
@@ -90,11 +98,11 @@ def read_dataset(path):
 def setup_assets(directory):
     for name, (url, size, checksum) in ASSETS.items():
         ensure_asset(directory / name, url, size, checksum)
-    train = read_dataset(directory / TRAIN_DATA)
+    train = read_dataset(directory / TRAIN_DATA, skip_missing_answers=True)
     heldout = read_dataset(directory / EVAL_DATA)
     train_ids = {row["unique_id"] for row in train}
     heldout_ids = {row["unique_id"] for row in heldout}
-    if len(train) != 12000 or len(heldout) != 500 or train_ids & heldout_ids:
+    if len(train_ids) != len(train) or len(heldout_ids) != 500 or len(heldout) != 500 or train_ids & heldout_ids:
         raise ValueError("The expected disjoint OpenAI MATH splits could not be verified")
     print(f"Ready: {len(train):,} training and {len(heldout):,} held-out problems")
 
@@ -117,7 +125,10 @@ def load_model(weights, device):
 
 
 def train(args):
-    data = read_dataset(args.train_data or args.assets / TRAIN_DATA)
+    data = read_dataset(
+        args.train_data or args.assets / TRAIN_DATA,
+        skip_missing_answers=args.train_data is None,
+    )
     if args.steps < 1 or args.rollouts < 2 or args.max_new_tokens < 1:
         raise ValueError("Training requires positive steps and generation length, and at least two rollouts")
     device = resolve_device(args.device)

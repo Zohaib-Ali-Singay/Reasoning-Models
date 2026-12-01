@@ -16,7 +16,7 @@ python run_experiment.py setup
 
 For a CPU-only environment, substitute /whl/cpu for /whl/cu126 in the first command, using the same download.pytorch.org URL. CPU can run regression tests and short checks. Use a CUDA GPU for a full training run.
 
-Setup downloads the Qwen3 base checkpoint and tokenizer from [rasbt/qwen3-from-scratch](https://huggingface.co/rasbt/qwen3-from-scratch) and separate JSONL files from [OpenAI PRM800K](https://github.com/openai/prm800k#math-splits). It checks the sources against expected sizes and checksums where specified, validates the rows, and checks that the 12,000 training and 500 evaluation IDs are disjoint. Keeping these files in assets/ lets subsequent runs reuse them.
+Setup downloads the Qwen3 base checkpoint and tokenizer from [rasbt/qwen3-from-scratch](https://huggingface.co/rasbt/qwen3-from-scratch) and separate JSONL files from [OpenAI PRM800K](https://github.com/openai/prm800k#math-splits). It checks the sources against expected sizes and checksums where specified, validates the rows, and checks that the training and 500 evaluation IDs are disjoint. It reports and omits training rows without reference answers from the published 12,000-row split. Keeping these files in assets/ lets subsequent runs reuse them.
 
 ## Train and resume
 
