@@ -447,7 +447,7 @@ def generate_text_basic_stream_cache(
 
     # In the first round, the whole input is provided to the model as before.
     out = model(token_ids, cache=cache)[:, -1]
-    for _ in range(max_new_tokens):
+    for index in range(max_new_tokens):
         next_token = torch.argmax(out, dim=-1, keepdim=True)
 
         if (eos_token_id is not None
@@ -456,7 +456,8 @@ def generate_text_basic_stream_cache(
 
         yield next_token
         # Consequent iterations only feed the next_token to the input.
-        out = model(next_token, cache=cache)[:, -1]
+        if index + 1 < max_new_tokens:
+            out = model(next_token, cache=cache)[:, -1]
 
 
 def generate_stats(output_token_ids, tokenizer, start_time, end_time):
@@ -503,7 +504,7 @@ def main():
 
     tokenizer = Qwen3Tokenizer(tokenizer_file_path=tokenizer_file_path)
     model = Qwen3Model(QWEN_CONFIG_06_B)
-    model.load_state_dict(torch.load(model_file, map_location="cpu"))
+    model.load_state_dict(torch.load(model_file, map_location="cpu", weights_only=True))
     model.to(device)
 
     prompt = "Explain large language models in a single sentence."
@@ -527,6 +528,10 @@ def main():
         generated_ids.append(token.squeeze(0))
 
     end_time = time.time()
+
+    if not generated_ids:
+        print("No tokens generated.")
+        return
 
     output_token_ids_tensor = torch.cat(generated_ids, dim=0)
     generate_stats(output_token_ids_tensor, tokenizer, start_time, end_time)

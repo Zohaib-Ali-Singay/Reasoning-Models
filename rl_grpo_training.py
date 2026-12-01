@@ -1,310 +1,63 @@
-"""
-Reinforcement learning code — RLVR with GRPO (Group Relative Policy Optimization).
+"""RLVR with a simplified group-relative, sequence-level policy gradient."""
 
-This is the RL training part of the pipeline — it is separate from the base
-model architecture (see reasoning_model.py, which defines Qwen3Model,
-Qwen3Tokenizer, KVCache, get_device, etc., all imported below).
-
-Pipeline implemented here:
-  1. Math-answer verification/grading utilities             -> used to build
-     a verifiable reward signal.
-  2. top_p_filter                                            -> used for
-     stochastic rollout sampling.
-  3. render_prompt, sample_response, reward_rlvr             -> generate a
-     rollout and score it.
-  4. sequence_logprob                                        -> sequence-level
-     log-probability of a rollout, used as the training signal.
-  5. compute_grpo_loss                                       -> combines
-     rollouts + rewards + advantages + logprobs into the GRPO policy
-     gradient loss.
-  6. train_rlvr_grpo                                         -> the full
-     training loop (optimizer step, checkpointing, CSV logging).
-
-Requires: torch, sympy, tokenizers
-"""
-
-import re
-import time
+import csv
+import hashlib
+import json
+import math
+import random
+from collections import Counter
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import torch
 
-from reasoning_model import (
-    Qwen3Model,
-    Qwen3Tokenizer,
-    KVCache,
-    QWEN_CONFIG_06_B,
-    get_device,
-)
-
-
-# =============================================================================
-# Math answer verification / grading utilities
-# (Used to build the verifiable reward signal for RLVR.)
-# =============================================================================
-
-def get_last_boxed(text):
-    boxed_start_idx = text.rfind(r"\boxed")  # Find the last occurrence of "\boxed".
-    if boxed_start_idx == -1:
-        return None
-
-    current_idx = boxed_start_idx + len(r"\boxed")  # Position after "\boxed".
-
-    while current_idx < len(text) and text[current_idx].isspace():  # Skip whitespace.
-        current_idx += 1
-
-    if current_idx >= len(text) or text[current_idx] != "{":  # Expect opening brace.
-        return None
-
-    current_idx += 1
-    brace_depth = 1
-    content_start_idx = current_idx
-
-    while current_idx < len(text) and brace_depth > 0:  # Parse braces with nesting.
-        char = text[current_idx]
-        if char == "{":
-            brace_depth += 1
-        elif char == "}":
-            brace_depth -= 1
-        current_idx += 1
-
-    if brace_depth != 0:  # Account for unbalanced braces.
-        return None
-
-    return text[content_start_idx:current_idx - 1]  # Content inside outer braces.
-
-
-RE_NUMBER = re.compile(  # Regex for extracting numeric values from text.
-    r"-?(?:\d+/\d+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-)
-
-
-def extract_final_candidate(text, fallback="number_then_full"):
-    result = ""  # Default return value if nothing matches.
-
-    if text:
-        boxed = get_last_boxed(text.strip())  # Prefer the last boxed expression.
-        if boxed:
-            result = boxed.strip().strip("$ ")
-        elif fallback in ("number_then_full", "number_only"):  # No boxed expr: fallback.
-            m = RE_NUMBER.findall(text)
-            if m:
-                result = m[-1]  # Use the last number.
-            elif fallback == "number_then_full":
-                result = text  # Else return full text if no number is found.
-    return result
-
-
-LATEX_FIXES = [  # LaTeX formatting to be replaced (original -> new).
-    (r"\\left\s*", ""),
-    (r"\\right\s*", ""),
-    (r"\\,|\\!|\\;|\\:", ""),
-    (r"\\cdot", "*"),
-    (r"\u00B7|\u00D7", "*"),
-    (r"\\\^\\circ", ""),
-    (r"\\dfrac", r"\\frac"),
-    (r"\\tfrac", r"\\frac"),
-    (r"°", ""),
-]
-
-RE_SPECIAL = re.compile(r"<\|[^>]+?\|>")  # Strip chat special tokens.
-SUPERSCRIPT_MAP = {
-    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
-    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
-    "⁺": "+", "⁻": "-", "⁽": "(", "⁾": ")",
-}
-
-
-def normalize_text(text):
-    if not text:
-        return ""
-    text = RE_SPECIAL.sub("", text).strip()
-
-    match = re.match(r"^[A-Za-z]\s*[.:]\s*(.+)$", text)  # Strip leading MC labels.
-    if match:
-        text = match.group(1)
-
-    text = re.sub(r"\^\s*\{\s*\\circ\s*\}", "", text)  # Remove degree markers.
-    text = re.sub(r"\^\s*\\circ", "", text)
-    text = text.replace("°", "")
-
-    match = re.match(r"^\\text\{(?P<x>.+?)\}$", text)  # Unwrap \text{...}.
-    if match:
-        text = match.group("x")
-
-    text = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", text)  # Strip math wrappers.
-
-    for pat, rep in LATEX_FIXES:  # LaTeX canonicalization.
-        text = re.sub(pat, rep, text)
-
-    def convert_superscripts(s, base=None):
-        converted = "".join(
-            SUPERSCRIPT_MAP[ch] if ch in SUPERSCRIPT_MAP else ch
-            for ch in s
-        )
-        if base is None:
-            return converted
-        return f"{base}**{converted}"
-
-    text = re.sub(
-        r"([0-9A-Za-z\)\]\}])([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)",
-        lambda m: convert_superscripts(m.group(2), base=m.group(1)),
-        text,
-    )
-    text = convert_superscripts(text)
-
-    text = text.replace("\\%", "%").replace("$", "").replace("%", "")
-    text = re.sub(
-        r"\\sqrt\s*\{([^}]*)\}",
-        lambda match: f"sqrt({match.group(1)})",
-        text,
-    )
-    text = re.sub(
-        r"\\sqrt\s+([^\\\s{}]+)",
-        lambda match: f"sqrt({match.group(1)})",
-        text,
-    )
-
-    text = re.sub(  # Convert LaTeX fractions into division form.
-        r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}",
-        lambda match: f"({match.group(1)})/({match.group(2)})",
-        text,
-    )
-    text = re.sub(
-        r"\\frac\s+([^\s{}]+)\s+([^\s{}]+)",
-        lambda match: f"({match.group(1)})/({match.group(2)})",
-        text,
-    )
-
-    text = text.replace("^", "**")  # Handle exponents and mixed numbers.
-    text = re.sub(
-        r"(?<=\d)\s+(\d+/\d+)",
-        lambda match: "+" + match.group(1),
-        text,
-    )
-
-    text = re.sub(  # Remove thousands separators in numbers.
-        r"(?<=\d),(?=\d\d\d(\D|$))",
-        "",
-        text,
-    )
-
-    return text.replace("{", "").replace("}", "").strip().lower()
-
-
-def sympy_parser(expr):
-    from sympy.parsing import sympy_parser as spp
-    from sympy.core.sympify import SympifyError
-    from sympy.polys.polyerrors import PolynomialError
-    from tokenize import TokenError
-
-    if expr is None or len(expr) > 2000:  # Avoid crashing on long garbage responses.
-        return None
-
-    try:
-        return spp.parse_expr(
-            expr,
-            transformations=(
-                *spp.standard_transformations,
-                spp.implicit_multiplication_application,  # Allow "2y" -> "2*y".
-            ),
-            evaluate=True,
-        )
-    except (SympifyError, SyntaxError, TypeError, AttributeError,
-            IndexError, TokenError, ValueError, PolynomialError):
-        return None
-
-
-def equality_check(expr_gtruth, expr_pred):
-    from sympy import simplify
-    from sympy.core.sympify import SympifyError
-
-    if expr_gtruth == expr_pred:  # Exact string match.
-        return True
-
-    gtruth, pred = sympy_parser(expr_gtruth), sympy_parser(expr_pred)
-
-    if gtruth is not None and pred is not None:  # Symbolic comparison.
-        try:
-            return simplify(gtruth - pred) == 0
-        except (SympifyError, TypeError):
-            pass
-
-    return False
-
-
-def split_into_parts(text):
-    result = [text]
-
-    if text:
-        if (
-            len(text) >= 2
-            and text[0] in "([" and text[-1] in ")]"
-            and "," in text[1:-1]
-        ):
-            items = [p.strip() for p in text[1:-1].split(",")]
-            if all(items):
-                result = items
-    else:
-        result = []
-
-    return result
+from math_verifier import Verdict, compare_answers, get_last_boxed, grade_response
+from reasoning_model import KVCache
 
 
 def grade_answer(pred_text, gt_text):
-    result = False  # Default outcome if checks fail.
-    if pred_text is not None and gt_text is not None:
-        gt_parts = split_into_parts(normalize_text(gt_text))
-        pred_parts = split_into_parts(normalize_text(pred_text))
-
-        if (gt_parts and pred_parts
-                and len(gt_parts) == len(pred_parts)):
-            result = all(
-                equality_check(gt, pred)
-                for gt, pred in zip(gt_parts, pred_parts)
-            )
-
-    return result
+    return compare_answers(pred_text, gt_text) == Verdict.CORRECT
 
 
-# =============================================================================
-# Top-p (nucleus) filtering, used for stochastic rollout sampling
-# =============================================================================
+def reward_rlvr(answer_text, ground_truth):
+    verdict, _ = grade_response(answer_text, ground_truth)
+    return float(verdict == Verdict.CORRECT)
+
+
+def _top_p_mask(probas, top_p):
+    sorted_probas, sorted_idx = probas.sort(dim=-1, descending=True, stable=True)
+    keep = sorted_probas.cumsum(dim=-1) - sorted_probas < top_p
+    keep[..., 0] = True
+    return torch.zeros_like(keep).scatter(-1, sorted_idx, keep)
+
 
 def top_p_filter(probas, top_p):
     if top_p is None or top_p >= 1.0:
         return probas
-
-    sorted_probas, sorted_idx = torch.sort(probas, dim=1, descending=True)  # Step 4.1
-    cumprobas = torch.cumsum(sorted_probas, dim=1)  # Step 4.2
-
-    prefix = cumprobas - sorted_probas
-    keep = prefix < top_p  # Step 4.3: apply top-p threshold.
-    keep[:, 0] = True
-
-    kept_sorted = torch.where(
-        keep, sorted_probas,
-        torch.zeros_like(sorted_probas)
-    )
-
-    filtered = torch.zeros_like(probas).scatter(1, sorted_idx, kept_sorted)
-
-    denom = torch.sum(filtered, dim=1, keepdim=True).clamp_min(1e-12)
-    return filtered / denom  # Step 4.4: renormalize.
+    filtered = probas.masked_fill(~_top_p_mask(probas, top_p), 0.0)
+    return filtered / filtered.sum(dim=-1, keepdim=True)
 
 
-# =============================================================================
-# RLVR with GRPO
-# =============================================================================
+def policy_logprobs(logits, temperature, top_p):
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    if top_p is not None and not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    logprobs = torch.log_softmax(logits.float() / temperature, dim=-1)
+    if top_p is None or top_p == 1:
+        return logprobs
+    keep = _top_p_mask(logprobs.exp(), top_p)
+    logprobs = logprobs.masked_fill(~keep, -torch.inf)
+    return logprobs - torch.logsumexp(logprobs, dim=-1, keepdim=True)
+
 
 def render_prompt(prompt):
-    template = (
+    return (
         "You are a helpful math assistant.\n"
         "Answer the question and write the final result on a new line as:\n"
         "\\boxed{ANSWER}\n\n"
         f"Question:\n{prompt}\n\nAnswer:"
     )
-    return template
 
 
 @torch.no_grad()
@@ -314,64 +67,38 @@ def sample_response(
     prompt,
     device,
     max_new_tokens=512,
-    temperature=0.8,
-    top_p=0.9,
+    temperature=1.0,
+    top_p=1.0,
 ):
-    input_ids = torch.tensor(
-        tokenizer.encode(prompt),
-        device=device
-    )
-
-    cache = KVCache(n_layers=model.cfg["n_layers"])  # Cache K/V for efficient generation.
+    token_ids = tokenizer.encode(prompt)
+    if not token_ids:
+        raise ValueError("The prompt produced no tokens")
+    if max_new_tokens < 1 or len(token_ids) + max_new_tokens > model.cfg["context_length"]:
+        raise ValueError("Prompt plus generated tokens must fit the model context")
+    input_ids = torch.tensor(token_ids, dtype=torch.long, device=device)
+    cache = KVCache(model.cfg["n_layers"])
     model.reset_kv_cache()
     logits = model(input_ids.unsqueeze(0), cache=cache)[:, -1]
-
     generated = []
-    for _ in range(max_new_tokens):
-        if temperature and temperature != 1.0:  # Apply temperature scaling.
-            logits = logits / temperature
-
-        probas = torch.softmax(logits, dim=-1)
-        probas = top_p_filter(probas, top_p)  # Apply top-p filter.
+    for index in range(max_new_tokens):
         next_token = torch.multinomial(
-            probas.cpu(), num_samples=1
-        ).to(device)
-
+            policy_logprobs(logits, temperature, top_p).exp(), num_samples=1
+        )
         token_id = next_token.item()
         generated.append(token_id)
-
-        if (
-            tokenizer.eos_token_id is not None
-            and token_id == tokenizer.eos_token_id
-        ):
+        if token_id == tokenizer.eos_token_id or index + 1 == max_new_tokens:
             break
-
         logits = model(next_token, cache=cache)[:, -1]
 
-    full_token_ids = torch.cat(
-        [input_ids,
-         torch.tensor(generated, device=device, dtype=input_ids.dtype)]
-    )
+    full_token_ids = torch.cat((input_ids, input_ids.new_tensor(generated)))
     return full_token_ids, input_ids.numel(), tokenizer.decode(generated)
 
 
-def reward_rlvr(answer_text, ground_truth):
-    extracted = extract_final_candidate(
-        answer_text, fallback=None  # Require \boxed{} format to return an answer.
-    )
-    if not extracted:
-        return 0.0
-    correct = grade_answer(extracted, ground_truth)
-    return float(correct)
-
-
-def sequence_logprob(model, token_ids, prompt_len):
-    logits = model(token_ids.unsqueeze(0)).squeeze(0).float()
-    logprobs = torch.log_softmax(logits, dim=-1)
-    selected = logprobs[:-1].gather(
-        1, token_ids[1:].unsqueeze(-1)
-    ).squeeze(-1)
-    return torch.sum(selected[prompt_len - 1:])
+def sequence_logprob(model, token_ids, prompt_len, temperature=1.0, top_p=1.0):
+    logits = model(token_ids.unsqueeze(0)).squeeze(0)[prompt_len - 1:-1]
+    logprobs = policy_logprobs(logits, temperature, top_p)
+    selected = logprobs.gather(1, token_ids[prompt_len:].unsqueeze(-1))
+    return selected.sum()
 
 
 def compute_grpo_loss(
@@ -381,89 +108,85 @@ def compute_grpo_loss(
     device,
     num_rollouts=2,
     max_new_tokens=256,
-    temperature=0.8,
-    top_p=0.9,
+    temperature=1.0,
+    top_p=1.0,
 ):
-    assert num_rollouts >= 2
-    roll_logps, roll_rewards, samples = [], [], []
+    if num_rollouts < 2:
+        raise ValueError("num_rollouts must be at least two")
     prompt = render_prompt(example["problem"])
-
+    samples, rollouts, roll_rewards = [], [], []
     was_training = model.training
     model.eval()
-
-    for _ in range(num_rollouts):  # Generate rollouts.
-        token_ids, prompt_len, text = sample_response(
-            model=model,
-            tokenizer=tokenizer,
-            prompt=prompt,
-            device=device,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_p=top_p,
-        )
-
-        reward = reward_rlvr(text, example["answer"])  # Compute reward.
-
-        logp = sequence_logprob(model, token_ids, prompt_len)  # Sequence logprob.
-
-        roll_logps.append(logp)
-        roll_rewards.append(reward)
-        samples.append(
-            {
+    try:
+        for _ in range(num_rollouts):
+            token_ids, prompt_len, text = sample_response(
+                model, tokenizer, prompt, device, max_new_tokens, temperature, top_p
+            )
+            verdict, answer = grade_response(text, example["answer"])
+            reward = float(verdict == Verdict.CORRECT)
+            rollouts.append((token_ids, prompt_len))
+            roll_rewards.append(reward)
+            samples.append({
                 "text": text,
+                "answer": answer,
+                "verdict": verdict.value,
                 "reward": reward,
                 "gen_len": token_ids.numel() - prompt_len,
-            }
-        )
+            })
 
-    if was_training:
-        model.train()
+        rewards = torch.tensor(roll_rewards, device=device)
+        advantages = (rewards - rewards.mean()) / (rewards.std() + 1e-4)
+        no_signal = min(roll_rewards) == max(roll_rewards)
+        if no_signal:
+            loss = next(model.parameters()).reshape(-1)[0].float() * 0
+        else:
+            logps = torch.stack([
+                sequence_logprob(model, ids, length, temperature, top_p)
+                for ids, length in rollouts
+            ])
+            if not torch.isfinite(logps).all():
+                raise FloatingPointError(
+                    "A sampled token had non-finite log probability during scoring. "
+                    "Use top_p=1.0 to avoid a cutoff that is sensitive to rounding."
+                )
+            loss = -(advantages * logps).mean()
 
-    rewards = torch.tensor(roll_rewards, device=device)  # Collect rewards.
-
-    advantages = (rewards - rewards.mean()) / (rewards.std() + 1e-4)  # Group-relative advantages.
-
-    logps = torch.stack(roll_logps)  # Collect all logprobs.
-
-    pg_loss = -(advantages.detach() * logps).mean()  # Policy gradient loss.
-    loss = pg_loss  # No KL term in this simplified GRPO objective.
-
-    return {
-        "loss": loss.item(),
-        "pg_loss": pg_loss.item(),
-        "rewards": roll_rewards,
-        "advantages": advantages.detach().cpu().tolist(),
-        "samples": samples,
-        "loss_tensor": loss,
-    }
-
-
-def save_checkpoint(model, checkpoint_dir, step, suffix=""):
-    checkpoint_dir = Path(checkpoint_dir)
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    suffix = f"-{suffix}" if suffix else ""
-    ckpt_path = (
-        checkpoint_dir /
-        f"qwen3-0.6B-rlvr-grpo-step{step:05d}{suffix}.pth"
-    )
-    torch.save(model.state_dict(), ckpt_path)
-    return ckpt_path
+        return {
+            "loss": loss.item(),
+            "pg_loss": loss.item(),
+            "rewards": roll_rewards,
+            "advantages": advantages.tolist(),
+            "samples": samples,
+            "no_signal": no_signal,
+            "loss_tensor": loss,
+        }
+    finally:
+        model.train(was_training)
 
 
-def append_csv_metrics(
-    csv_log_path, step_idx, total_steps,
-    loss, reward_avg, avg_response_len,
-):
-    if not csv_log_path.exists():
-        csv_log_path.write_text(
-            "step,total_steps,loss,reward_avg,avg_response_len\n",
-            encoding="utf-8",
-        )
-    with csv_log_path.open("a", encoding="utf-8") as f:
-        f.write(
-            f"{step_idx},{total_steps},{loss:.6f},{reward_avg:.6f},"
-            f"{avg_response_len:.6f}\n"
-        )
+def _atomic_write(path, write, binary=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "w+b" if binary else "w"
+    kwargs = {} if binary else {"encoding": "utf-8", "newline": ""}
+    with NamedTemporaryFile(mode=mode, dir=path.parent, delete=False, **kwargs) as file:
+        temporary = Path(file.name)
+        try:
+            write(file)
+            file.flush()
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _save_metrics(path, history):
+    def write(file):
+        csv_writer = csv.DictWriter(file, fieldnames=list(history[0]))
+        csv_writer.writeheader()
+        csv_writer.writerows(history)
+
+    _atomic_write(path, write)
 
 
 def train_rlvr_grpo(
@@ -474,124 +197,138 @@ def train_rlvr_grpo(
     steps=None,
     num_rollouts=2,
     max_new_tokens=256,
-    temperature=0.8,
-    top_p=0.9,
+    temperature=1.0,
+    top_p=1.0,
     lr=1e-5,
     checkpoint_every=50,
     checkpoint_dir=".",
     csv_log_path=None,
+    *,
+    seed=0,
+    resume_from=None,
+    checkpoint_metadata=None,
+    use_bf16_autocast=False,
 ):
-    if steps is None:
-        steps = len(math_data)
+    if not math_data or any(
+        not isinstance(row, dict) or any(
+            not isinstance(row.get(key), str) or not row[key].strip()
+            for key in ("problem", "answer")
+        ) for row in math_data
+    ):
+        raise ValueError("Training data must contain rows with non-empty problem and answer strings")
+    steps = len(math_data) if steps is None else steps
+    if steps < 1 or checkpoint_every < 0:
+        raise ValueError("Provide at least one step and a non-negative checkpoint interval")
+    if num_rollouts < 2 or max_new_tokens < 1 or not math.isfinite(lr) or lr <= 0:
+        raise ValueError("Provide at least two rollouts, positive generation length and learning rate")
+    device = torch.device(device)
+    if use_bf16_autocast and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("BF16 autocast requires a supported CUDA GPU")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)  # Initialize optimizer.
+    order = list(range(len(math_data)))
+    random.Random(seed).shuffle(order)
+    data = [[row["problem"], row["answer"]] for row in math_data]
+    data_hash = hashlib.sha256(json.dumps(data).encode("utf-8")).hexdigest()
+    settings = {
+        "seed": seed,
+        "data_sha256": data_hash,
+        "device_type": device.type,
+        "torch_version": str(torch.__version__),
+        "model_config": {key: str(value) for key, value in model.cfg.items()},
+        "num_rollouts": num_rollouts,
+        "max_new_tokens": max_new_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "lr": lr,
+        "bf16_autocast": use_bf16_autocast,
+        "metadata": checkpoint_metadata or {},
+    }
+
+    destination = Path(checkpoint_dir)
+    checkpoint = destination / "checkpoint-latest.pth"
+    metrics = Path(csv_log_path) if csv_log_path is not None else destination / "metrics.csv"
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    history = []
+    first_step = 0
+
+    if resume_from is not None:
+        state = torch.load(resume_from, map_location="cpu", weights_only=True)
+        if state.get("format_version") != 1 or state.get("settings") != settings:
+            raise ValueError("Resume requires a training checkpoint and the original settings")
+        first_step = state["step"]
+        history = state["history"]
+        if steps < first_step:
+            raise ValueError("The target step cannot precede the checkpoint step")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["cpu_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(state["cuda_rng"], device=device)
+        del state
+        if history:
+            _save_metrics(metrics, history)
+        if first_step == steps:
+            return model
+    else:
+        if checkpoint.exists() or metrics.exists():
+            raise FileExistsError("This output already contains a run. Resume or choose a new directory.")
+        torch.manual_seed(seed)
+
     model.train()
-    current_step = 0
-
-    if csv_log_path is None:
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        csv_log_path = f"train_rlvr_grpo_metrics_{timestamp}.csv"
-    csv_log_path = Path(csv_log_path)
-
-    try:
-        for step in range(steps):  # Iterate over training steps.
-            optimizer.zero_grad()  # Reset gradients.
-
-            current_step = step + 1
-            example = math_data[step % len(math_data)]
-
-            stats = compute_grpo_loss(  # Compute GRPO loss.
-                model=model,
-                tokenizer=tokenizer,
-                example=example,
-                device=device,
-                num_rollouts=num_rollouts,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                top_p=top_p,
+    for step in range(first_step, steps):
+        optimizer.zero_grad(set_to_none=True)
+        example = math_data[order[step % len(order)]]
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16_autocast):
+            stats = compute_grpo_loss(
+                model, tokenizer, example, device, num_rollouts, max_new_tokens,
+                temperature, top_p,
             )
 
-            stats["loss_tensor"].backward()  # Backward pass.
+        if not stats["no_signal"]:
+            stats["loss_tensor"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
 
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # Gradient clipping.
-
-            optimizer.step()  # Update weights.
-
-            reward_avg = torch.tensor(stats["rewards"]).mean().item()
-            step_tokens = sum(
-                sample["gen_len"] for sample in stats["samples"]
-            )
-            avg_response_len = (
-                step_tokens / len(stats["samples"]) if stats["samples"] else 0.0
-            )
-            append_csv_metrics(  # Log metrics.
-                csv_log_path, current_step, steps,
-                stats["loss"], reward_avg, avg_response_len,
-            )
-            print(
-                f"[Step {current_step}/{steps}] "
-                f"loss={stats['loss']:.4f} "
-                f"reward_avg={reward_avg:.3f} "
-                f"avg_resp_len={avg_response_len:.1f}"
-            )
-
-            if checkpoint_every and current_step % checkpoint_every == 0:  # Periodic checkpoint.
-                ckpt_path = save_checkpoint(
-                    model=model,
-                    checkpoint_dir=checkpoint_dir,
-                    step=current_step,
-                )
-                print(f"Saved checkpoint to {ckpt_path}")
-
-    except KeyboardInterrupt:
-        ckpt_path = save_checkpoint(
-            model=model,
-            checkpoint_dir=checkpoint_dir,
-            step=max(1, current_step),
-            suffix="interrupt",
+        verdicts = Counter(sample["verdict"] for sample in stats["samples"])
+        reward_avg = sum(stats["rewards"]) / num_rollouts
+        avg_len = sum(sample["gen_len"] for sample in stats["samples"]) / num_rollouts
+        del stats["loss_tensor"]
+        completed = step + 1
+        history.append({
+            "step": completed,
+            "total_steps": steps,
+            "loss": stats["loss"],
+            "reward_avg": reward_avg,
+            "avg_resp_len": avg_len,
+            "no_signal": int(stats["no_signal"]),
+            **{verdict.value: verdicts[verdict.value] for verdict in Verdict},
+        })
+        _save_metrics(metrics, history)
+        print(
+            f"[Step {completed}/{steps}] loss={stats['loss']:.4f} "
+            f"reward_avg={reward_avg:.3f} avg_resp_len={avg_len:.1f} "
+            f"no_signal={stats['no_signal']}", flush=True,
         )
-        print(f"\nKeyboardInterrupt. Saved checkpoint to {ckpt_path}")
-        return model
 
+        if completed == steps or (checkpoint_every and completed % checkpoint_every == 0):
+            state = {
+                "format_version": 1,
+                "step": completed,
+                "settings": settings,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "cpu_rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                "history": history,
+            }
+            _atomic_write(checkpoint, lambda file: torch.save(state, file), binary=True)
+            print(f"Saved checkpoint to {checkpoint}", flush=True)
     return model
 
 
-# =============================================================================
-# Example usage (requires local tokenizer + pretrained checkpoint + a
-# math_train dataset of dicts with "problem" and "answer" keys, e.g. MATH-500
-# training split).
-# =============================================================================
-def main():
-    device = get_device()
-
-    tokenizer_file_path = Path("qwen3") / "tokenizer-base.json"
-    model_file = Path("qwen3") / "qwen3-0.6B-base.pth"
-
-    tokenizer = Qwen3Tokenizer(tokenizer_file_path=tokenizer_file_path)
-    model = Qwen3Model(QWEN_CONFIG_06_B)
-    model.load_state_dict(torch.load(model_file, map_location="cpu"))
-    model.to(device)
-
-    # Placeholder: replace with the actual MATH training split, a list of
-    # dicts like {"problem": "...", "answer": "..."}.
-    math_train = []
-
-    torch.manual_seed(0)
-    train_rlvr_grpo(
-        model=model,
-        tokenizer=tokenizer,
-        math_data=math_train,
-        device=device,
-        steps=50,
-        num_rollouts=4,
-        max_new_tokens=512,
-        temperature=0.8,
-        top_p=0.9,
-        lr=1e-5,
-        checkpoint_every=5,
-        checkpoint_dir=".",
-    )
-
-
 if __name__ == "__main__":
-    main()
+    import sys
+
+    from run_experiment import main
+
+    main(["train", *sys.argv[1:]])

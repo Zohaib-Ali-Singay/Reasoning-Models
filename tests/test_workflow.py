@@ -1,0 +1,133 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+
+from math_verifier import Verdict, grade_response
+from reasoning_model import (
+    QWEN_CONFIG_06_B, Qwen3Model, Qwen3Tokenizer,
+    generate_text_basic_stream, generate_text_basic_stream_cache,
+)
+from rl_grpo_training import policy_logprobs, train_rlvr_grpo
+from run_experiment import ensure_asset, evaluate_model, file_sha256, read_dataset, write_comparison
+
+
+torch.set_num_threads(1)
+CPU = torch.device("cpu")
+CFG = dict(QWEN_CONFIG_06_B, dtype=torch.float32, context_length=64, hidden_dim=24,
+           emb_dim=16, n_heads=2, n_layers=2, head_dim=8, n_kv_groups=1, vocab_size=4)
+EXAMPLE = {"problem": "What is 2 + 2?", "answer": "4", "unique_id": "toy/1"}
+
+
+class VerifierTest(unittest.TestCase):
+    def test_truth_preserving_comparison(self):
+        cases = [
+            (r"\boxed{25\%}", "0.25", Verdict.CORRECT),
+            (r"\boxed{25}", r"25\%", Verdict.INCORRECT),
+            (r"\boxed{(0,1)}", "[0,1]", Verdict.INCORRECT),
+            (r"\boxed{\frac{2}{4}}", "0.5", Verdict.CORRECT),
+            (r"\boxed{\frac{1}{4}}", r"\frac{1}{2}", Verdict.INCORRECT),
+            (r"The result is 4", "4", Verdict.MISSING_BOXED),
+            (r"\boxed{4} \boxed{5}", "4", Verdict.INCORRECT),
+            (r"\boxed{" + "x" * 1025 + "}", "4", Verdict.UNPARSEABLE),
+        ]
+        for raw, target, expected in cases:
+            with self.subTest(raw=raw, target=target):
+                self.assertEqual(grade_response(raw, target)[0], expected)
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        tokenizer_path = self.directory / "tokenizer-base.json"
+        tokenizer = Tokenizer(WordLevel(
+            {"[UNK]": 0, r"\boxed{4}": 1, r"\boxed{5}": 2, "Answer:": 3},
+            unk_token="[UNK]",
+        ))
+        tokenizer.pre_tokenizer = WhitespaceSplit()
+        tokenizer.save(str(tokenizer_path))
+        self.tokenizer = Qwen3Tokenizer(tokenizer_path)
+        torch.manual_seed(14)
+        self.base = Qwen3Model(CFG)
+
+    def test_cached_generation_and_immediate_eos(self):
+        input_ids = torch.tensor([[0, 1, 3]])
+        uncached = list(generate_text_basic_stream(self.base, input_ids, 4))
+        cached = list(generate_text_basic_stream_cache(self.base, input_ids, 4))
+        torch.testing.assert_close(torch.cat(cached, dim=1), torch.cat(uncached, dim=1))
+        eos = cached[0].item()
+        self.assertEqual(list(generate_text_basic_stream_cache(self.base, input_ids, 4, eos)), [])
+
+    def test_sampling_distribution(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0]], requires_grad=True)
+        full = policy_logprobs(logits, 2.0, 1.0)
+        torch.testing.assert_close(full, torch.log_softmax(logits / 2, dim=-1))
+        top = policy_logprobs(logits, 1.0, 0.5)
+        torch.testing.assert_close(top.exp(), torch.tensor([[0.0, 0.0, 1.0]]))
+        top[0, -1].backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_no_signal_leaves_weights_unchanged(self):
+        original = {key: value.clone() for key, value in self.base.state_dict().items()}
+        target = dict(EXAMPLE, answer="9999")
+        train_rlvr_grpo(
+            self.base, self.tokenizer, [target], CPU,
+            steps=1, max_new_tokens=1, checkpoint_dir=self.directory / "zero",
+        )
+        checkpoint = torch.load(
+            self.directory / "zero" / "checkpoint-latest.pth", weights_only=True,
+        )
+        self.assertEqual(checkpoint["history"][0]["no_signal"], 1)
+        self.assertFalse(checkpoint["optimizer"]["state"])
+        for key, value in self.base.state_dict().items():
+            torch.testing.assert_close(value, original[key], rtol=0, atol=0)
+
+    def test_train_save_resume_compare(self):
+        uninterrupted, resumed = Qwen3Model(CFG), Qwen3Model(CFG)
+        uninterrupted.load_state_dict(self.base.state_dict())
+        resumed.load_state_dict(self.base.state_dict())
+        full_path, resume_path = self.directory / "full", self.directory / "resume"
+        options = dict(num_rollouts=32, max_new_tokens=1, seed=87, temperature=20.0, lr=1e-3)
+        train_rlvr_grpo(uninterrupted, self.tokenizer, [EXAMPLE], CPU,
+                       steps=2, checkpoint_dir=full_path, **options)
+        train_rlvr_grpo(resumed, self.tokenizer, [EXAMPLE], CPU,
+                       steps=1, checkpoint_dir=resume_path, **options)
+        checkpoint_path = resume_path / "checkpoint-latest.pth"
+        trained = Qwen3Model(CFG)
+        train_rlvr_grpo(trained, self.tokenizer, [EXAMPLE], CPU, steps=2,
+                       checkpoint_dir=resume_path, resume_from=checkpoint_path, **options)
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+        self.assertEqual(checkpoint["step"], 2)
+        self.assertEqual(len(checkpoint["history"]), 2)
+        self.assertTrue(checkpoint["optimizer"]["state"])
+        for key, value in uninterrupted.state_dict().items():
+            torch.testing.assert_close(value, trained.state_dict()[key], rtol=0, atol=0)
+
+        before = evaluate_model(self.base, self.tokenizer, [EXAMPLE], CPU, 1)
+        after = evaluate_model(trained, self.tokenizer, [EXAMPLE], CPU, 1)
+        report_path = self.directory / "comparison.json"
+        write_comparison(report_path, before, after, "toy", 1)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["examples"], 1)
+        self.assertEqual(report["predictions"][0]["trained"]["id"], EXAMPLE["unique_id"])
+
+    def test_verified_asset_and_bad_dataset(self):
+        source = self.directory / "source.jsonl"
+        source.write_text(json.dumps(EXAMPLE) + "\n", encoding="utf-8")
+        target = self.directory / "nested" / "download.jsonl"
+        ensure_asset(target, source.as_uri(), source.stat().st_size, file_sha256(source))
+        self.assertEqual(read_dataset(target), [EXAMPLE])
+        target.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            read_dataset(target)
+
+
+if __name__ == "__main__":
+    unittest.main()

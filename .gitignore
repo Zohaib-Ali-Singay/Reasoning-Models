@@ -216,3 +216,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Experiment inputs and outputs
+/assets/
+/runs/
+/qwen3/
+*.pth
+*.partial
+train_rlvr_grpo_metrics_*.csv
