@@ -14,7 +14,7 @@ from reasoning_model import QWEN_CONFIG_06_B, Qwen3Model, Qwen3Tokenizer, genera
 from rl_grpo_training import _atomic_write, render_prompt, train_rlvr_grpo
 
 
-MODEL_SOURCE = "https://huggingface.co/rasbt/qwen3-from-scratch/resolve/8a3862b"
+MODEL_SOURCE = "https://huggingface.co/rasbt/qwen3-from-scratch/resolve/8a3862bde98adf1c10e551bc4a400bf836f11e78"
 MATH_SOURCE = "https://media.githubusercontent.com/media/openai/prm800k/main/prm800k/math_splits"
 BASE_WEIGHTS = "qwen3-0.6B-base.pth"
 TOKENIZER = "tokenizer-base.json"

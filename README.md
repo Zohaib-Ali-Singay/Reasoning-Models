@@ -49,3 +49,5 @@ python -m unittest discover -s tests -v
 ~~~
 
 The tests use a tiny CPU model and synthetic data. They cover grading, policy probabilities, cached decoding, immediate EOS, no-update groups, deterministic checkpoint resume, and paired evaluation. They don't require downloading the real model or the MATH dataset.
+
+GitHub Actions also runs a short CPU smoke test with the published Qwen3 checkpoint and both MATH splits. It exercises setup, checkpoint resume, and a two-question comparison. Its four-token generation limit is for workflow verification only.
