@@ -13,7 +13,7 @@ from reasoning_model import (
     QWEN_CONFIG_06_B, Qwen3Model, Qwen3Tokenizer,
     generate_text_basic_stream, generate_text_basic_stream_cache,
 )
-from rl_grpo_training import policy_logprobs, train_rlvr_grpo
+from rl_grpo_training import compute_grpo_loss, policy_logprobs, train_rlvr_grpo
 from run_experiment import ensure_asset, evaluate_model, file_sha256, read_dataset, write_comparison
 
 
@@ -73,6 +73,18 @@ class PipelineTest(unittest.TestCase):
         torch.testing.assert_close(top.exp(), torch.tensor([[0.0, 0.0, 1.0]]))
         top[0, -1].backward()
         self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_bf16_autocast_keeps_scoring_gradients(self):
+        torch.manual_seed(87)
+        result = compute_grpo_loss(
+            self.base, self.tokenizer, EXAMPLE, CPU, num_rollouts=32,
+            max_new_tokens=1, temperature=20.0, use_bf16_autocast=True,
+        )
+        self.assertFalse(result["no_signal"])
+        result["loss_tensor"].backward()
+        query_gradient = self.base.trf_blocks[0].att.W_query.weight.grad
+        self.assertIsNotNone(query_gradient)
+        self.assertTrue(torch.isfinite(query_gradient).all())
 
     def test_no_signal_leaves_weights_unchanged(self):
         original = {key: value.clone() for key, value in self.base.state_dict().items()}

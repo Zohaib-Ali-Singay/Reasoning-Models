@@ -110,6 +110,8 @@ def compute_grpo_loss(
     max_new_tokens=256,
     temperature=1.0,
     top_p=1.0,
+    *,
+    use_bf16_autocast=False,
 ):
     if num_rollouts < 2:
         raise ValueError("num_rollouts must be at least two")
@@ -118,21 +120,27 @@ def compute_grpo_loss(
     was_training = model.training
     model.eval()
     try:
-        for _ in range(num_rollouts):
-            token_ids, prompt_len, text = sample_response(
-                model, tokenizer, prompt, device, max_new_tokens, temperature, top_p
-            )
-            verdict, answer = grade_response(text, example["answer"])
-            reward = float(verdict == Verdict.CORRECT)
-            rollouts.append((token_ids, prompt_len))
-            roll_rewards.append(reward)
-            samples.append({
-                "text": text,
-                "answer": answer,
-                "verdict": verdict.value,
-                "reward": reward,
-                "gen_len": token_ids.numel() - prompt_len,
-            })
+        # Give sampling and scoring distinct autocast caches. Sampling casts
+        # weights under no_grad; those casts must not be reused for backward.
+        device_type = torch.device(device).type
+        with torch.no_grad(), torch.autocast(
+            device_type, dtype=torch.bfloat16, enabled=use_bf16_autocast
+        ):
+            for _ in range(num_rollouts):
+                token_ids, prompt_len, text = sample_response(
+                    model, tokenizer, prompt, device, max_new_tokens, temperature, top_p
+                )
+                verdict, answer = grade_response(text, example["answer"])
+                reward = float(verdict == Verdict.CORRECT)
+                rollouts.append((token_ids, prompt_len))
+                roll_rewards.append(reward)
+                samples.append({
+                    "text": text,
+                    "answer": answer,
+                    "verdict": verdict.value,
+                    "reward": reward,
+                    "gen_len": token_ids.numel() - prompt_len,
+                })
 
         rewards = torch.tensor(roll_rewards, device=device)
         advantages = (rewards - rewards.mean()) / (rewards.std() + 1e-4)
@@ -140,10 +148,13 @@ def compute_grpo_loss(
         if no_signal:
             loss = next(model.parameters()).reshape(-1)[0].float() * 0
         else:
-            logps = torch.stack([
-                sequence_logprob(model, ids, length, temperature, top_p)
-                for ids, length in rollouts
-            ])
+            with torch.autocast(
+                device_type, dtype=torch.bfloat16, enabled=use_bf16_autocast
+            ):
+                logps = torch.stack([
+                    sequence_logprob(model, ids, length, temperature, top_p)
+                    for ids, length in rollouts
+                ])
             if not torch.isfinite(logps).all():
                 raise FloatingPointError(
                     "A sampled token had non-finite log probability during scoring. "
@@ -278,11 +289,10 @@ def train_rlvr_grpo(
     for step in range(first_step, steps):
         optimizer.zero_grad(set_to_none=True)
         example = math_data[order[step % len(order)]]
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16_autocast):
-            stats = compute_grpo_loss(
-                model, tokenizer, example, device, num_rollouts, max_new_tokens,
-                temperature, top_p,
-            )
+        stats = compute_grpo_loss(
+            model, tokenizer, example, device, num_rollouts, max_new_tokens,
+            temperature, top_p, use_bf16_autocast=use_bf16_autocast,
+        )
 
         if not stats["no_signal"]:
             stats["loss_tensor"].backward()
