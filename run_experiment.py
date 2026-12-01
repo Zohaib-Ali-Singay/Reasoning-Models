@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 from collections import Counter
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -147,6 +148,10 @@ def train(args):
     data = read_dataset(args.train_data) if args.train_data else official_splits(args.assets)[0]
     if args.steps < 1 or args.rollouts < 2 or args.max_new_tokens < 1:
         raise ValueError("Training requires positive steps and generation length, and at least two rollouts")
+    if not 0 < args.clip_epsilon < 1 or args.policy_updates < 1:
+        raise ValueError("Clip epsilon must be in (0, 1), and policy updates must be positive")
+    if not math.isfinite(args.kl_beta) or args.kl_beta < 0:
+        raise ValueError("KL beta must be finite and non-negative")
     device = resolve_device(args.device)
     bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     tokenizer_file = args.assets / TOKENIZER
@@ -158,12 +163,25 @@ def train(args):
     else:
         model = load_model(args.initial_weights or args.assets / BASE_WEIGHTS, device)
 
+    objective = {}
+    if args.objective == "clipped":
+        objective = {
+            "clip_epsilon": args.clip_epsilon,
+            "policy_updates": args.policy_updates,
+            "kl_beta": args.kl_beta,
+        }
+        if args.kl_beta:
+            reference_path = args.assets / BASE_WEIGHTS
+            objective["reference_id"] = file_sha256(reference_path)
+            with torch.no_grad():
+                objective["reference_model"] = load_model(reference_path, device).eval()
+
     train_rlvr_grpo(
         model, tokenizer, data, device, steps=args.steps, num_rollouts=args.rollouts,
         max_new_tokens=args.max_new_tokens, lr=args.lr, checkpoint_every=args.checkpoint_every,
         checkpoint_dir=args.output, seed=args.seed, resume_from=args.resume,
         checkpoint_metadata={"tokenizer_sha256": file_sha256(tokenizer_file)},
-        use_bf16_autocast=bf16,
+        use_bf16_autocast=bf16, **objective,
     )
 
 
@@ -267,6 +285,13 @@ def main(argv=None):
     training.add_argument("--checkpoint-every", type=int, default=10)
     training.add_argument("--seed", type=int, default=0)
     training.add_argument("--lr", type=float, default=1e-5)
+    training.add_argument("--objective", choices=("clipped", "simple"), default="clipped",
+                          help="Clipped token-level GRPO or the sequence-level baseline")
+    training.add_argument("--policy-updates", type=int, default=2,
+                          help="Optimizer passes per informative rollout group")
+    training.add_argument("--clip-epsilon", type=float, default=0.2)
+    training.add_argument("--kl-beta", type=float, default=0.04,
+                          help="Frozen-base KL regularization strength for clipped GRPO")
     evaluation.add_argument("--eval-data", type=Path)
     evaluation.add_argument("--base", type=Path)
     evaluation.add_argument("--trained", type=Path, required=True)

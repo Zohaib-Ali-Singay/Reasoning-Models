@@ -2,7 +2,7 @@
 
 A from-scratch PyTorch implementation of a Qwen3-style 0.6B decoder, with a reproducible reinforcement-learning experiment for mathematical reasoning. The model loads pretrained weights and learns from a binary reward for the final boxed answer.
 
-The trainer uses a **simplified GRPO-style objective**. It samples a group of responses, standardizes their outcome rewards within the group, and applies a sequence-level policy-gradient loss. Sampling and loss use the same probability distribution. The objective does not include the original GRPO clipped ratio or reference-policy KL term. Groups with identical rewards are logged and skipped by the optimizer.
+The default trainer uses **outcome-supervised clipped GRPO** with the per-token clipped probability ratio and sampled reference-policy KL penalty from [DeepSeekMath](https://arxiv.org/html/2402.03300#S4.SS1). It generates one group per question, fixes the old token probabilities for that group, and takes **two optimizer updates** on the same responses. It uses a clipping width of **0.2** and a KL coefficient of **0.04** against the frozen pretrained Qwen3 model. Groups with identical rewards are logged and skip both updates, including KL-only updates. The earlier sequence-level baseline is available with `--objective simple`.
 
 ## Install and set up
 
@@ -24,13 +24,13 @@ Setup downloads the Qwen3 base checkpoint and tokenizer from [rasbt/qwen3-from-s
 python run_experiment.py train --device cuda --steps 50 --output runs/grpo
 ~~~
 
-The run writes metrics.csv and checkpoint-latest.pth. The metrics break down correct, incorrect, missing boxed, and unparseable answers, and mark groups without a reward difference. A checkpoint contains the model, optimizer, RNG state, settings, and metrics through its completed step. The latest checkpoint is replaced only after a new one has been written. By default, the trainer checkpoints every 10 steps and at the final step.
+The run writes metrics.csv and checkpoint-latest.pth. A step is one question and its rollout group. The console prints each group’s wall time and the number of optimizer updates. For clipped runs, metrics.csv also records the final update’s sampled KL and the mean fraction of tokens whose reward term was clipped. The metrics break down correct, incorrect, missing boxed, and unparseable answers, and mark groups without a reward difference. A checkpoint contains the model, optimizer, RNG state, settings, and metrics through its completed step. The latest checkpoint is replaced only after a new one has been written. By default, the trainer checkpoints every 10 steps and at the final step.
 
 ~~~sh
 python run_experiment.py train --device cuda --steps 50 --output runs/grpo --resume runs/grpo/checkpoint-latest.pth
 ~~~
 
-Use the same data, tokenizer, device type, PyTorch version, and training settings when resuming. The step count is the total target. Steps after the last saved checkpoint will be replayed. The full-model workflow keeps FP32 parameters and uses BF16 autocast on supported CUDA GPUs. After the optimizer has taken a step, a resumable checkpoint can be about **7.2 GB**. When replacing it, temporary disk usage can reach about **14.4 GB** for the two checkpoint copies, plus the downloaded assets. On molab, export checkpoint-latest.pth to persistent remote storage before the session ends. Bring it back into a new session and pass its path to --resume.
+Use the same data, tokenizer, device type, PyTorch version, and training settings when resuming. Add `--objective simple` when resuming a checkpoint from the original sequence-level trainer. Start a separate output directory for a new clipped run. The frozen reference is loaded from the base weights on each launch and its checksum is checked on resume. The step count is the total target. Steps after the last saved checkpoint will be replayed. The full-model workflow keeps FP32 parameters and uses BF16 autocast on supported CUDA GPUs. After the optimizer has taken a step, a resumable checkpoint can be about **7.2 GB**. When replacing it, temporary disk usage can reach about **14.4 GB** for the two checkpoint copies, plus the downloaded assets. On molab, export checkpoint-latest.pth to persistent remote storage before the session ends. Bring it back into a new session and pass its path to --resume.
 
 The standalone training script accepts the same flags as the train command. To use custom data, supply --train-data pointing to JSONL records with non-empty problem and answer strings.
 
