@@ -1,80 +1,53 @@
-# Reasoning Model (From Scratch)
+# Reasoning Models
 
-A from-scratch PyTorch implementation of a small reasoning language model (Qwen3-style architecture) plus a reinforcement-learning training pipeline (RLVR with GRPO) to teach it step-by-step math reasoning.
+A from-scratch PyTorch implementation of a Qwen3-style 0.6B decoder, with a reproducible reinforcement-learning experiment for mathematical reasoning. The model loads pretrained weights and learns from a binary reward for the final boxed answer.
 
-## Files
+The trainer uses a **simplified GRPO-style objective**. It samples a group of responses, standardizes their outcome rewards within the group, and applies a sequence-level policy-gradient loss. Sampling and loss use the same probability distribution. The objective does not include the original GRPO clipped ratio or reference-policy KL term. Groups with identical rewards are logged and skipped by the optimizer.
 
-### `reasoning_model.py`
-The core model architecture and text generation code.
+## Install and set up
 
-- **RMSNorm** — root-mean-square layer normalization
-- **FeedForward** — SwiGLU-style gated feedforward block
-- **RoPE** (`compute_rope_params`, `apply_rope`) — rotary position embeddings
-- **GroupedQueryAttention** — grouped-query attention with QK-Norm and KV-cache support
-- **TransformerBlock** — combines attention + feedforward + norms
-- **Qwen3Model** — the full 28-layer, 0.6B-parameter transformer model
-- **KVCache** — key/value cache for fast incremental decoding
-- **QWEN_CONFIG_06_B** — model configuration dictionary
-- **Qwen3Tokenizer** — tokenizer wrapper supporting both plain and "thinking" (reasoning) chat modes
-- **Generation utilities** — `generate_text_basic_stream`, `generate_text_basic_stream_cache`, `generate_stats`, `get_device`
+Use Python 3.12 and run commands from the repository root. On Windows or Linux with NVIDIA, first select the appropriate CUDA build from the [PyTorch install guide](https://pytorch.org/get-started/locally/). For example, the CUDA 12.6 build of the pinned PyTorch version is available for Windows x64 and Linux x86-64. On molab, enable the GPU and use the same pinned version if a different version is preinstalled.
 
-To run generation you need a `tokenizer-base.json` file and a matching pretrained checkpoint (`qwen3-0.6B-base.pth`) on disk — this file defines the model/tokenizer/generation code only, not the weights.
+~~~sh
+python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -r requirements.txt
+python run_experiment.py setup
+~~~
 
-### `rl_grpo_training.py`
-Reinforcement learning code — RLVR (Reinforcement Learning with Verifiable Rewards) using the GRPO (Group Relative Policy Optimization) algorithm. Imports the model classes from `reasoning_model.py`.
+For a CPU-only environment, substitute /whl/cpu for /whl/cu126 in the first command, using the same download.pytorch.org URL. CPU can run regression tests and short checks. Use a CUDA GPU for a full training run.
 
-Pipeline:
+Setup downloads the Qwen3 base checkpoint and tokenizer from [rasbt/qwen3-from-scratch](https://huggingface.co/rasbt/qwen3-from-scratch) and separate JSONL files from [OpenAI PRM800K](https://github.com/openai/prm800k#math-splits). It checks the sources against expected sizes and checksums where specified, validates the rows, and keeps all 500 evaluation rows. It reports and omits training rows without reference answers or with IDs or question text that match held-out examples. Keeping these files in assets/ lets subsequent runs reuse them.
 
-1. **Math-answer verification/grading utilities** (`get_last_boxed`, `extract_final_candidate`, `normalize_text`, `equality_check`, `grade_answer`) — parse and verify a model's answer against a ground-truth answer, used to build a verifiable reward signal.
-2. **`top_p_filter`** — nucleus sampling used for stochastic rollout generation.
-3. **`render_prompt`, `sample_response`, `reward_rlvr`** — format a prompt, generate a rollout (a full model response), and score it.
-4. **`sequence_logprob`** — differentiable sequence-level log-probability of a rollout, the core training signal.
-5. **`compute_grpo_loss`** — combines rollouts, rewards, group-relative advantages, and log-probabilities into the GRPO policy-gradient loss.
-6. **`train_rlvr_grpo`** — the full training loop: optimizer step, gradient clipping, checkpointing, and CSV metric logging.
+## Train and resume
 
-To actually train, you need a real math dataset (a list of `{"problem": ..., "answer": ...}` dicts, e.g. a MATH-style dataset) passed as `math_data`.
+~~~sh
+python run_experiment.py train --device cuda --steps 50 --output runs/grpo
+~~~
 
-## Requirements
+The run writes metrics.csv and checkpoint-latest.pth. The metrics break down correct, incorrect, missing boxed, and unparseable answers, and mark groups without a reward difference. A checkpoint contains the model, optimizer, RNG state, settings, and metrics through its completed step. The latest checkpoint is replaced only after a new one has been written. By default, the trainer checkpoints every 10 steps and at the final step.
 
-```
-pip install torch tokenizers sympy
-```
+~~~sh
+python run_experiment.py train --device cuda --steps 50 --output runs/grpo --resume runs/grpo/checkpoint-latest.pth
+~~~
 
-## Usage
+Use the same data, tokenizer, device type, PyTorch version, and training settings when resuming. The step count is the total target. Steps after the last saved checkpoint will be replayed. The full-model workflow keeps FP32 parameters and uses BF16 autocast on supported CUDA GPUs. After the optimizer has taken a step, a resumable checkpoint can be about **7.2 GB**. When replacing it, temporary disk usage can reach about **14.4 GB** for the two checkpoint copies, plus the downloaded assets. On molab, export checkpoint-latest.pth to persistent remote storage before the session ends. Bring it back into a new session and pass its path to --resume.
 
-```python
-from pathlib import Path
-import torch
+The standalone training script accepts the same flags as the train command. To use custom data, supply --train-data pointing to JSONL records with non-empty problem and answer strings.
 
-from reasoning_model import Qwen3Model, Qwen3Tokenizer, QWEN_CONFIG_06_B, get_device
-from rl_grpo_training import train_rlvr_grpo
+## Compare on held-out MATH-500
 
-device = get_device()
-tokenizer = Qwen3Tokenizer(tokenizer_file_path=Path("qwen3/tokenizer-base.json"))
-model = Qwen3Model(QWEN_CONFIG_06_B)
-model.load_state_dict(torch.load("qwen3/qwen3-0.6B-base.pth", map_location="cpu"))
-model.to(device)
+~~~sh
+python run_experiment.py compare --device cuda --trained runs/grpo/checkpoint-latest.pth
+~~~
 
-math_train = [
-    {"problem": "What is 2 + 2?", "answer": "4"},
-    # ... more examples
-]
+The default uses all 500 evaluation problems, greedy decoding, the same prompt and generation budget for both checkpoints, and the same final-answer verifier. The JSON report at runs/comparison.json contains both accuracies, the percentage-point change, verdict counts, and paired predictions. Use --limit 10 for a smoke comparison. Accuracy can increase, stay flat, or decrease. A small run alone does not establish a reasoning improvement.
 
-train_rlvr_grpo(
-    model=model,
-    tokenizer=tokenizer,
-    math_data=math_train,
-    device=device,
-    steps=50,
-    num_rollouts=4,
-    max_new_tokens=512,
-    lr=1e-5,
-    checkpoint_every=5,
-    checkpoint_dir=".",
-)
-```
+## Verify the code
 
-## Notes
+~~~sh
+python -m unittest discover -s tests -v
+~~~
 
-- Both files have been verified to compile and run: the model instantiates correctly, a forward pass and KV-cache generation step run end-to-end, and the full GRPO loss + backward pass (rollout → reward → advantage → loss → gradients) completes without error on a small test model.
-- Batching is not implemented in the RL loop — each training step generates rollouts one at a time, since RL training already requires generating multiple long sequences per step.
+The tests use a tiny CPU model and synthetic data. They cover grading, policy probabilities, cached decoding, immediate EOS, no-update groups, deterministic checkpoint resume, and paired evaluation. They don't require downloading the real model or the MATH dataset.
+
+GitHub Actions also runs a short CPU smoke test with the published Qwen3 checkpoint and both MATH splits. It exercises setup, checkpoint resume, and a two-question comparison. Its four-token generation limit is for workflow verification only.
